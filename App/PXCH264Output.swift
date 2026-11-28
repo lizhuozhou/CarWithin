@@ -1,3 +1,4 @@
+import Accelerate
 import CoreImage
 import CoreMedia
 import CoreVideo
@@ -6,7 +7,7 @@ import VideoToolbox
 
 /// Keeps encoding and the instrument's TCP frame requests off the CarPlay receive queue.
 final class PXCH264Output {
-    private let queue = DispatchQueue(label: "CarWithin.pxc.h264", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "CarWithin.pxc.h264", qos: .userInteractive)
     private var session: Session?
 
     deinit { stop() }
@@ -114,6 +115,11 @@ final class PXCH264Output {
         private let compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
         private var cachedFit: (source: CVPixelBuffer, size: InstrumentFrameSize, buffer: CVPixelBuffer)?
         private var cachedJPEG: (source: CVPixelBuffer, size: InstrumentFrameSize, data: Data)?
+        // The head unit pulls frames on its own cadence. When CarPlay has not produced a new
+        // picture, resend the already encoded access unit instead of burning CPU on a duplicate
+        // encode. Keyed by source sequence so a fresh frame always invalidates it.
+        private var cachedFrame: (sequence: UInt64, size: InstrumentFrameSize, format: TailingVideoFormat, data: Data)?
+        private var loggedFrameReuse = false
         // The pull worker owns this timer and buffer. The UI only sets testRequested under lock.
         private var testUntil = -Double.infinity
         private var testPicture: (size: InstrumentFrameSize, buffer: CVPixelBuffer)?
@@ -136,7 +142,7 @@ final class PXCH264Output {
             self.queue = queue
             self.profile = connection.profile
             self.decodeQueue = connection.profile == .carbit
-                ? DispatchQueue(label: "CarWithin.carbit.decode", qos: .userInitiated) : queue
+                ? DispatchQueue(label: "CarWithin.carbit.decode", qos: .userInteractive) : queue
             self.allowHardwareDecoding = connection.profile == .carbit
             self.frameRate = frameRate
             self.sourceSize = sourceSize
@@ -203,9 +209,22 @@ final class PXCH264Output {
                             }
                             waitingForSource = false
                             let testing = pattern != nil
+                            // A pull can arrive faster than CarPlay delivers a new picture. Reuse
+                            // the encoded access unit for that source frame instead of re-encoding
+                            // the same pixels on every pull (the main cause of encoder starvation).
+                            let reusable = !testing && picture.sequence != 0
                             let frame: Data
-                            if format == .jpeg {
-                                frame = try queue.sync { try jpeg(picture.image, size: size) }
+                            if reusable, let cached = cachedFrame,
+                               cached.sequence == picture.sequence, cached.size == size, cached.format == format {
+                                frame = cached.data
+                                if !loggedFrameReuse {
+                                    loggedFrameReuse = true
+                                    onLog(CWL("亿连：源画面未更新，复用已编码帧以降低编码负载"))
+                                }
+                            } else if format == .jpeg {
+                                let data = try queue.sync { try jpeg(picture.image, size: size) }
+                                frame = data
+                                cachedFrame = reusable ? (picture.sequence, size, format, data) : nil
                             } else {
                                 var result = queue.sync {
                                     encode(picture.image, size: size, at: now, forceKeyframe: first || testing != wasTesting)
@@ -224,6 +243,7 @@ final class PXCH264Output {
                                 guard active else { break }
                                 guard let result else { throw TailingError.timeout(CWL("等待 H.264 编码画面")) }
                                 frame = result.data
+                                cachedFrame = reusable ? (picture.sequence, size, format, frame) : nil
                             }
                             let writeStarted = ProcessInfo.processInfo.systemUptime
                             try connection.sendFrame(frame, format: format)
@@ -523,6 +543,7 @@ final class PXCH264Output {
                 }
                 if encoder == nil {
                     guard now - lastEncodeFailure >= 0.5 else { return nil }
+                    cachedFrame = nil
                     encoder = try H264Encoder(width: size.width, height: size.height,
                                               fps: frameRate.rawValue, bitrate: bitrate(for: size)) { [weak self] result in
                         guard let self else { return }
@@ -547,6 +568,7 @@ final class PXCH264Output {
             } catch {
                 encoder?.invalidate()
                 encoder = nil
+                cachedFrame = nil
                 lastKeyframe = -.infinity
                 lock.withLock { encoded = nil }
                 logCodecFailure(CWL("编码"), error, lastFailure: &lastEncodeFailure)
@@ -577,17 +599,67 @@ final class PXCH264Output {
                     [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
             }
             guard status == kCVReturnSuccess, let buffer else { throw ConfigurationError(CWL("无法分配缩放画面（{1}）", [String(status)])) }
-            let scale = destination.width / source.extent.width
-            let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let positioned = scaled.transformed(by: CGAffineTransform(
-                translationX: destination.minX - scaled.extent.minX,
-                y: destination.minY - scaled.extent.minY))
-            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-            compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
-                              to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+            // Accelerate is markedly faster than Core Image's software renderer for the
+            // BGRA -> BGRA letterbox path used by 亿连. Keep Core Image as a fallback for
+            // unusual pixel formats.
+            if !fitWithVImage(image, into: buffer, content: destination) {
+                let scale = destination.width / source.extent.width
+                let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let positioned = scaled.transformed(by: CGAffineTransform(
+                    translationX: destination.minX - scaled.extent.minX,
+                    y: destination.minY - scaled.extent.minY))
+                let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+                compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
+                                  to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+            }
             if profile == .carbit { cachedFit = (image, size, buffer) }
             sampleCarbitPixels(source: image, fitted: buffer, content: destination)
             return buffer
+        }
+
+        /// Fills `destination` with black and scales `source` into `content` using vImage.
+        /// Returns false when the pixel formats are not the expected 32BGRA pair.
+        private func fitWithVImage(_ source: CVPixelBuffer, into destination: CVPixelBuffer, content: CGRect) -> Bool {
+            guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA,
+                  CVPixelBufferGetPixelFormatType(destination) == kCVPixelFormatType_32BGRA,
+                  CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return false }
+            guard CVPixelBufferLockBaseAddress(destination, []) == kCVReturnSuccess else {
+                CVPixelBufferUnlockBaseAddress(source, .readOnly)
+                return false
+            }
+            defer {
+                CVPixelBufferUnlockBaseAddress(destination, [])
+                CVPixelBufferUnlockBaseAddress(source, .readOnly)
+            }
+            guard let sourceBase = CVPixelBufferGetBaseAddress(source),
+                  let destinationBase = CVPixelBufferGetBaseAddress(destination) else { return false }
+            let canvasWidth = CVPixelBufferGetWidth(destination)
+            let canvasHeight = CVPixelBufferGetHeight(destination)
+            let destinationRowBytes = CVPixelBufferGetBytesPerRow(destination)
+            for row in 0..<canvasHeight {
+                memset(destinationBase + row * destinationRowBytes, 0, canvasWidth * 4)
+            }
+            let x = max(0, Int(content.minX.rounded()))
+            let y = max(0, Int(content.minY.rounded()))
+            let width = min(canvasWidth - x, Int(content.width.rounded()))
+            let height = min(canvasHeight - y, Int(content.height.rounded()))
+            guard width > 0, height > 0 else { return false }
+            var input = vImage_Buffer(data: sourceBase,
+                                      height: vImagePixelCount(CVPixelBufferGetHeight(source)),
+                                      width: vImagePixelCount(CVPixelBufferGetWidth(source)),
+                                      rowBytes: CVPixelBufferGetBytesPerRow(source))
+            var scaled = vImage_Buffer()
+            guard vImageBuffer_Init(&scaled, vImagePixelCount(height), vImagePixelCount(width), 32,
+                                    vImage_Flags(kvImageNoFlags)) == kvImageNoError else { return false }
+            defer { free(scaled.data) }
+            let status = vImageScale_ARGB8888(&input, &scaled, nil, vImage_Flags(kvImageNoFlags))
+            guard status == kvImageNoError, let scaledData = scaled.data else { return false }
+            for row in 0..<height {
+                let target = destinationBase + (y + row) * destinationRowBytes + x * 4
+                let from = scaledData + row * scaled.rowBytes
+                memcpy(target, from, width * 4)
+            }
+            return true
         }
 
         // Only record aggregate RGB peaks. Exclude letterboxing when comparing the two frames.
@@ -711,6 +783,7 @@ final class PXCH264Output {
             }
             encoder?.invalidate()
             encoder = nil
+            cachedFrame = nil
             cachedFit = nil
             cachedJPEG = nil
             relayCondition.lock(); relayBuffer.reset(); relayCondition.broadcast(); relayCondition.unlock()
