@@ -146,8 +146,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let audioRoutePicker: AVRoutePickerView = {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = false
-        picker.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        picker.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        // Do not pin width/height constraints here. Settings rows add this view as a
+        // UITableViewCell.accessoryView after calling sizeToFit() with autoresizing masks
+        // enabled; explicit anchors conflict with that and leave the route button with a
+        // broken hit area (visible but not tappable). A fixed frame keeps it tappable.
+        picker.frame = CGRect(x: 0, y: 0, width: 44, height: 44)
+        picker.tintColor = .systemOrange
+        picker.activeTintColor = .systemOrange
         return picker
     }()
     private var selectedZeehoCanvas: ZeehoCanvas {
@@ -2661,11 +2666,10 @@ extension ReceiverViewController {
     fileprivate func soundPage() -> SettingsPageController {
         page(CWL("声音")) { [unowned self] in
             guard outputMode == .browser else {
-                let phone = SoundOutput.phone
-                return [SettingsSection(footer: phone.explanation + " 停止 CarPlay 后普通音乐仍无声时，先在这里或控制中心选中耳机，并检查媒体音量。", [
-                    .info(CWL("声音输出"), CWL("由 iPhone 输出")),
+                return [SettingsSection(footer: CWL("亿连/PXC 通道不传声音。要让车机出声，先把 iPhone 与车机配对蓝牙，再在下方选中它；未选外部设备时声音只从 iPhone 扬声器播放。切换后请重启 CarPlay 生效。"), [
+                    .info(CWL("声音输出"), CWL("走 iPhone 音频路由（蓝牙／扬声器）")),
                     .info("当前声音路由", audioRouteDescription),
-                    .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
+                    .control("选择耳机或车机蓝牙", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ])]
             }
             let choices = SoundOutput.allCases.filter { output in

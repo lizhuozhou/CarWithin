@@ -125,20 +125,27 @@ final class CarPlayAudio {
                     try session.setCategory(category, mode: .default, options: options)
                 }
                 try session.setActive(true)
-                if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
-                    // In the same-device session CarAudio is our own virtual CarPlay receiver.
-                    // Feeding decoded audio back into that route leaves the physical speaker silent.
+                // In the same-device session CarAudio is our own virtual CarPlay receiver.
+                // Feeding decoded audio back into that route would loop and mute the physical
+                // output. Only force the iPhone speaker when no physical output is selected —
+                // otherwise honour the user's route so a paired car stereo (Bluetooth A2DP,
+                // headphones, USB) can actually play the sound.
+                let physicalOutputs = session.currentRoute.outputs.filter { $0.portType != .carAudio }
+                if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }),
+                   physicalOutputs.isEmpty {
                     if session.category != .playAndRecord {
                         try session.setCategory(.playAndRecord, mode: .default, options: options.union(.defaultToSpeaker))
                     }
                     do {
                         try session.overrideOutputAudioPort(.speaker)
                         Self.hasSpeakerOverride = true
-                        onLog?(CWL("本机音频避开 CarPlay 路由，改用 iPhone 扬声器"))
+                        onLog?(CWL("未选择外部输出，本机音频避开 CarPlay 虚拟路由，改用 iPhone 扬声器"))
                     } catch {
                         Self.deactivateSessionIfIdle()
                         throw error
                     }
+                } else if !physicalOutputs.isEmpty {
+                    onLog?(CWL("音频走已选外部输出：{1}", [String(describing: physicalOutputs.map { $0.portName }.joined(separator: ", "))]))
                 }
                 #endif
                 let engine: AVAudioEngine
